@@ -2,6 +2,8 @@ import SwiftUI
 import WidgetKit
 import ServiceManagement
 import CoreAudio
+import AuthenticationServices
+import CryptoKit
 
 @main
 struct SpotifyWidgetApp: App {
@@ -123,6 +125,7 @@ struct MenuBarPlayer: View {
             }
 
             Divider()
+            ConnectPicker()
             OutputDevicePicker()
             Toggle("Show song in menu bar", isOn: $showTitle)
             Toggle("Album art as wallpaper", isOn: Binding(get: { monitor.albumWallpaper }, set: { monitor.setAlbumWallpaper($0) }))
@@ -416,5 +419,223 @@ struct OutputDevicePicker: View {
             .labelsHidden()
             .pickerStyle(.menu)
         }
+    }
+}
+
+// MARK: Spotify Connect (Web API, PKCE login)
+
+struct ConnectDevice: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let type: String
+    let isActive: Bool
+}
+
+enum Keychain {
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.sztjonathan.spotifywidget",
+         kSecAttrAccount as String: account]
+    }
+    static func get(_ account: String) -> String? {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+    static func set(_ value: String?, _ account: String) {
+        SecItemDelete(query(account) as CFDictionary)
+        guard let value else { return }
+        var q = query(account)
+        q[kSecValueData as String] = Data(value.utf8)
+        SecItemAdd(q as CFDictionary, nil)
+    }
+}
+
+/// Moves Spotify playback between Spotify Connect devices (this Mac, phone, speakers). Needs Spotify Premium and a
+/// Client ID from developer.spotify.com with `spotify-widget://callback` added as a Redirect URI.
+final class SpotifyConnect: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = SpotifyConnect()
+    static let scheme = "spotify-widget"
+    static let redirect = "spotify-widget://callback"
+
+    @Published private(set) var devices: [ConnectDevice] = []
+    @Published private(set) var signedIn = Keychain.get("refresh") != nil
+    @Published private(set) var message: String?
+    @Published var clientID = UserDefaults.standard.string(forKey: "spotifyClientID") ?? ""
+
+    private var accessToken: String?
+    private var expiry = Date.distantPast
+    private var session: ASWebAuthenticationSession?
+
+    func saveClientID(_ id: String) {
+        clientID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(clientID, forKey: "spotifyClientID")
+    }
+
+    func signIn() {
+        guard !clientID.isEmpty else { message = "Enter your Client ID first."; return }
+        var bytes = [UInt8](repeating: 0, count: 64)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let verifier = Self.base64url(Data(bytes))
+        let challenge = Self.base64url(Data(SHA256.hash(data: Data(verifier.utf8))))
+
+        var c = URLComponents(string: "https://accounts.spotify.com/authorize")!
+        c.queryItems = [
+            .init(name: "client_id", value: clientID),
+            .init(name: "response_type", value: "code"),
+            .init(name: "redirect_uri", value: Self.redirect),
+            .init(name: "scope", value: "user-read-playback-state user-modify-playback-state"),
+            .init(name: "code_challenge_method", value: "S256"),
+            .init(name: "code_challenge", value: challenge),
+        ]
+        let session = ASWebAuthenticationSession(url: c.url!, callbackURLScheme: Self.scheme) { [weak self] url, error in
+            guard let self else { return }
+            guard let url, let code = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "code" })?.value else {
+                DispatchQueue.main.async { self.message = error == nil ? "Login was denied." : "Login cancelled." }
+                return
+            }
+            Task { await self.tokenRequest(["grant_type": "authorization_code", "code": code,
+                                            "redirect_uri": Self.redirect, "code_verifier": verifier]) }
+        }
+        session.presentationContextProvider = self
+        self.session = session
+        session.start()
+    }
+
+    func signOut() {
+        Keychain.set(nil, "refresh")
+        accessToken = nil
+        devices = []
+        signedIn = false
+        message = nil
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
+    }
+
+    // MARK: API
+
+    func refreshDevices() async {
+        guard let (data, _) = await api("GET", "me/player/devices"),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["devices"] as? [[String: Any]] else { return }
+        let found = list.compactMap { d -> ConnectDevice? in
+            guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
+            return ConnectDevice(id: id, name: name, type: d["type"] as? String ?? "",
+                                 isActive: d["is_active"] as? Bool ?? false)
+        }
+        await MainActor.run { self.devices = found; self.message = found.isEmpty ? "No devices found. Open Spotify on one." : nil }
+    }
+
+    func transfer(to id: String, play: Bool) async {
+        let body = try? JSONSerialization.data(withJSONObject: ["device_ids": [id], "play": play])
+        if let (_, status) = await api("PUT", "me/player", body), status == 204 || status == 200 {
+            // Spotify takes a moment to report the new active device.
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            await refreshDevices()
+        }
+    }
+
+    private func api(_ method: String, _ path: String, _ body: Data? = nil) async -> (Data, Int)? {
+        guard let token = await validToken(), let url = URL(string: "https://api.spotify.com/v1/" + path) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let body { req.httpBody = body; req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req), let http = resp as? HTTPURLResponse else {
+            await MainActor.run { self.message = "Couldn't reach Spotify." }
+            return nil
+        }
+        if http.statusCode == 403 {
+            await MainActor.run { self.message = "Spotify refused: Connect control needs a Premium account." }
+        } else if http.statusCode == 401 {
+            accessToken = nil
+        } else if http.statusCode >= 400, http.statusCode != 404 {
+            await MainActor.run { self.message = "Spotify error \(http.statusCode)." }
+        }
+        return (data, http.statusCode)
+    }
+
+    private func validToken() async -> String? {
+        if let t = accessToken, expiry > Date().addingTimeInterval(30) { return t }
+        guard let refresh = Keychain.get("refresh") else { return nil }
+        await tokenRequest(["grant_type": "refresh_token", "refresh_token": refresh])
+        return accessToken
+    }
+
+    @discardableResult
+    private func tokenRequest(_ params: [String: String]) async -> Bool {
+        var req = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var all = params
+        all["client_id"] = clientID
+        req.httpBody = all.map { "\($0.key)=\(Self.formEncode($0.value))" }.joined(separator: "&").data(using: .utf8)
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let access = json["access_token"] as? String else {
+            await MainActor.run { self.message = "Login failed. Check the Client ID and Redirect URI." }
+            return false
+        }
+        accessToken = access
+        expiry = Date().addingTimeInterval(json["expires_in"] as? Double ?? 3600)
+        if let refresh = json["refresh_token"] as? String { Keychain.set(refresh, "refresh") }
+        await MainActor.run { self.signedIn = true; self.message = nil }
+        await refreshDevices()
+        return true
+    }
+
+    private static func base64url(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func formEncode(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")) ?? s
+    }
+}
+
+struct ConnectPicker: View {
+    @ObservedObject private var connect = SpotifyConnect.shared
+    @ObservedObject var monitor = SpotifyMonitor.shared
+    @State private var idField = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !connect.signedIn {
+                if connect.clientID.isEmpty {
+                    HStack {
+                        TextField("Spotify Client ID", text: $idField).textFieldStyle(.roundedBorder)
+                        Button("Save") { connect.saveClientID(idField) }.disabled(idField.isEmpty)
+                    }
+                } else {
+                    HStack {
+                        Button("Connect to Spotify to pick a device") { connect.signIn() }
+                        Spacer()
+                        Button("Change ID") { connect.saveClientID(""); idField = "" }.buttonStyle(.link)
+                    }
+                }
+            } else {
+                HStack {
+                    Image(systemName: "hifispeaker.2.fill").foregroundStyle(.secondary)
+                    Picker("Device", selection: Binding(
+                        get: { connect.devices.first(where: \.isActive)?.id ?? "" },
+                        set: { id in Task { await connect.transfer(to: id, play: monitor.state.isPlaying) } })) {
+                        if !connect.devices.contains(where: \.isActive) { Text("No active device").tag("") }
+                        ForEach(connect.devices) { Text($0.name).tag($0.id) }
+                    }
+                    .labelsHidden().pickerStyle(.menu)
+                    Button { Task { await connect.refreshDevices() } } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.plain)
+                    Button("Sign out") { connect.signOut() }.buttonStyle(.link)
+                }
+            }
+            if let m = connect.message { Text(m).font(.system(size: 11)).foregroundStyle(.secondary) }
+        }
+        .task { if connect.signedIn { await connect.refreshDevices() } }
     }
 }
