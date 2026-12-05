@@ -1,6 +1,7 @@
 import SwiftUI
 import WidgetKit
 import ServiceManagement
+import CoreAudio
 
 @main
 struct SpotifyWidgetApp: App {
@@ -122,6 +123,7 @@ struct MenuBarPlayer: View {
             }
 
             Divider()
+            OutputDevicePicker()
             Toggle("Show song in menu bar", isOn: $showTitle)
             Toggle("Album art as wallpaper", isOn: Binding(get: { monitor.albumWallpaper }, set: { monitor.setAlbumWallpaper($0) }))
             Toggle("Open at login", isOn: Binding(get: { monitor.openAtLogin }, set: { monitor.setOpenAtLogin($0) }))
@@ -314,5 +316,105 @@ final class SpotifyMonitor: ObservableObject {
         image.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+    }
+}
+
+// MARK: Audio output device
+
+struct AudioOutput: Identifiable, Hashable {
+    let id: AudioDeviceID
+    let name: String
+}
+
+/// Lists the Mac's audio outputs and switches the system default, which is where Spotify plays.
+final class AudioDevices: ObservableObject {
+    static let shared = AudioDevices()
+
+    @Published private(set) var outputs: [AudioOutput] = []
+    @Published private(set) var current: AudioDeviceID = 0
+
+    private init() {
+        refresh()
+        // Devices come and go (AirPods, USB, HDMI) and the default can change from System Settings too.
+        for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
+            var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { [weak self] _, _ in
+                self?.refresh()
+            }
+        }
+    }
+
+    func refresh() {
+        outputs = Self.allDevices().compactMap { id in
+            guard Self.hasOutput(id), let name = Self.name(id) else { return nil }
+            return AudioOutput(id: id, name: name)
+        }
+        current = Self.defaultOutput()
+    }
+
+    func select(_ id: AudioDeviceID) {
+        var device = id
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        let status = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil,
+                                                UInt32(MemoryLayout<AudioDeviceID>.size), &device)
+        if status != noErr { NSLog("Switching output failed: \(status)") }
+        refresh()
+    }
+
+    private static func allDevices() -> [AudioDeviceID] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids
+    }
+
+    private static func hasOutput(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                              mScope: kAudioObjectPropertyScopeOutput,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        return AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr && size > 0
+    }
+
+    private static func name(_ id: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &name) == noErr else { return nil }
+        return name?.takeRetainedValue() as String?
+    }
+
+    private static func defaultOutput() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id)
+        return id
+    }
+}
+
+struct OutputDevicePicker: View {
+    @ObservedObject private var devices = AudioDevices.shared
+
+    var body: some View {
+        HStack {
+            Image(systemName: "speaker.wave.2.fill").foregroundStyle(.secondary)
+            Picker("Output", selection: Binding(get: { devices.current }, set: { devices.select($0) })) {
+                ForEach(devices.outputs) { Text($0.name).tag($0.id) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+        }
     }
 }
