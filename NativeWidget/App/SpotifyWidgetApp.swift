@@ -2,7 +2,7 @@ import SwiftUI
 import WidgetKit
 import ServiceManagement
 import CoreAudio
-import AuthenticationServices
+import Network
 import CryptoKit
 
 @main
@@ -454,11 +454,11 @@ enum Keychain {
 }
 
 /// Moves Spotify playback between Spotify Connect devices (this Mac, phone, speakers). Needs Spotify Premium and a
-/// Client ID from developer.spotify.com with `spotify-widget://callback` added as a Redirect URI.
-final class SpotifyConnect: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+/// Client ID from developer.spotify.com with `http://127.0.0.1:43821/callback` added as a Redirect URI.
+final class SpotifyConnect: NSObject, ObservableObject {
     static let shared = SpotifyConnect()
-    static let scheme = "spotify-widget"
-    static let redirect = "spotify-widget://callback"
+    static let port: UInt16 = 43821
+    static let redirect = "http://127.0.0.1:43821/callback"
 
     @Published private(set) var devices: [ConnectDevice] = []
     @Published private(set) var signedIn = Keychain.get("refresh") != nil
@@ -467,19 +467,22 @@ final class SpotifyConnect: NSObject, ObservableObject, ASWebAuthenticationPrese
 
     private var accessToken: String?
     private var expiry = Date.distantPast
-    private var session: ASWebAuthenticationSession?
+    private var listener: NWListener?
 
     func saveClientID(_ id: String) {
         clientID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         UserDefaults.standard.set(clientID, forKey: "spotifyClientID")
     }
 
+    /// Opens Spotify's login in the default browser and catches the reply on a local port. (An in-app login sheet
+    /// gets dismissed along with the menu bar popup as soon as you click into it.)
     func signIn() {
         guard !clientID.isEmpty else { message = "Enter your Client ID first."; return }
         var bytes = [UInt8](repeating: 0, count: 64)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         let verifier = Self.base64url(Data(bytes))
         let challenge = Self.base64url(Data(SHA256.hash(data: Data(verifier.utf8))))
+        let state = UUID().uuidString
 
         var c = URLComponents(string: "https://accounts.spotify.com/authorize")!
         c.queryItems = [
@@ -489,20 +492,44 @@ final class SpotifyConnect: NSObject, ObservableObject, ASWebAuthenticationPrese
             .init(name: "scope", value: "user-read-playback-state user-modify-playback-state"),
             .init(name: "code_challenge_method", value: "S256"),
             .init(name: "code_challenge", value: challenge),
+            .init(name: "state", value: state),
+            .init(name: "show_dialog", value: "true"),
         ]
-        let session = ASWebAuthenticationSession(url: c.url!, callbackURLScheme: Self.scheme) { [weak self] url, error in
-            guard let self else { return }
-            guard let url, let code = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "code" })?.value else {
-                DispatchQueue.main.async { self.message = error == nil ? "Login was denied." : "Login cancelled." }
-                return
-            }
-            Task { await self.tokenRequest(["grant_type": "authorization_code", "code": code,
-                                            "redirect_uri": Self.redirect, "code_verifier": verifier]) }
+        listener?.cancel()
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)
+        params.allowLocalEndpointReuse = true
+        guard let l = try? NWListener(using: params) else {
+            message = "Couldn't open port \(Self.port) for the login reply."
+            return
         }
-        session.presentationContextProvider = self
-        self.session = session
-        session.start()
+        l.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: .main)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, _ in
+                guard let self, let req = data.flatMap({ String(data: $0, encoding: .utf8) }),
+                      let path = req.split(separator: " ").dropFirst().first,
+                      let items = URLComponents(string: "http://127.0.0.1" + path)?.queryItems,
+                      path.hasPrefix("/callback") else { conn.cancel(); return }
+                let value = { (k: String) in items.first(where: { $0.name == k })?.value }
+                let ok = value("state") == state && value("code") != nil
+                let text = ok ? "Signed in. You can close this tab and go back to Spotify Widget."
+                              : "Spotify login failed: \(value("error") ?? "unexpected reply"). You can close this tab."
+                let body = "<html><body style='font:16px -apple-system;padding:40px'>\(text)</body></html>"
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body
+                conn.send(content: resp.data(using: .utf8), completion: .contentProcessed { _ in conn.cancel() })
+                self.listener?.cancel(); self.listener = nil
+                if ok, let code = value("code") {
+                    Task { await self.tokenRequest(["grant_type": "authorization_code", "code": code,
+                                                    "redirect_uri": Self.redirect, "code_verifier": verifier]) }
+                } else {
+                    self.message = value("error") == "access_denied" ? "Login was denied." : "Login failed: \(value("error") ?? "unexpected reply")."
+                }
+            }
+        }
+        l.start(queue: .main)
+        listener = l
+        message = "Finish logging in in your browser."
+        NSWorkspace.shared.open(c.url!)
     }
 
     func signOut() {
@@ -511,10 +538,6 @@ final class SpotifyConnect: NSObject, ObservableObject, ASWebAuthenticationPrese
         devices = []
         signedIn = false
         message = nil
-    }
-
-    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
     }
 
     // MARK: API
@@ -619,6 +642,8 @@ struct ConnectPicker: View {
                         Button("Change ID") { connect.saveClientID(""); idField = "" }.buttonStyle(.link)
                     }
                 }
+                Text("Redirect URI in your Spotify app settings: \(SpotifyConnect.redirect)")
+                    .font(.system(size: 10)).foregroundStyle(.secondary).textSelection(.enabled)
             } else {
                 HStack {
                     Image(systemName: "hifispeaker.2.fill").foregroundStyle(.secondary)
