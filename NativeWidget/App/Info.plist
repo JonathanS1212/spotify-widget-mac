@@ -11,4 +11,6 @@
   <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Spotify Widget needs to control Spotify to show the current track and play, pause and skip songs.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Spotify Widget looks for Chromecast and Google Home devices on your network so you can play Spotify on them.</string>
+  <key>NSBonjourServices</key><array><string>_googlecast._tcp</string></array>
 </dict></plist>
